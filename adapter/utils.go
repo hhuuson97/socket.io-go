@@ -5,6 +5,7 @@ import (
 )
 
 type TestSocketStore struct {
+	namespace   string
 	sockets     map[SocketID]Socket
 	mu          sync.Mutex
 	sendBuffers func(sid SocketID, buffers [][]byte) (ok bool)
@@ -18,6 +19,17 @@ func NewTestSocketStore() *TestSocketStore {
 		sendBuffers: func(sid SocketID, buffers [][]byte) (ok bool) { return true },
 	}
 }
+
+// Implements NamespaceProvider. Defaults to "/".
+func (s *TestSocketStore) Namespace() string {
+	if s.namespace == "" {
+		return "/"
+	}
+	return s.namespace
+}
+
+// Must be called before the store is passed to an adapter.
+func (s *TestSocketStore) SetNamespace(namespace string) { s.namespace = namespace }
 
 func (s *TestSocketStore) SendBuffers(sid SocketID, buffers [][]byte) (ok bool) {
 	return s.sendBuffers(sid, buffers)

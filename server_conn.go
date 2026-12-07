@@ -32,6 +32,10 @@ type serverConn struct {
 	parserMu sync.Mutex
 	parser   parser.Parser
 
+	// Received packets are handled in order, with a queue per namespace.
+	packetQueues serialQueues
+	ackQueues    serialQueues
+
 	closeOnce sync.Once
 	debug     Debugger
 }
@@ -90,10 +94,10 @@ func (c *serverConn) onEIOPacket(packets ...*eioparser.Packet) {
 }
 
 func (c *serverConn) onParserFinish(header *parser.PacketHeader, eventName string, decode parser.Decode) {
-	go func() {
-		if header.Namespace == "" {
-			header.Namespace = "/"
-		}
+	if header.Namespace == "" {
+		header.Namespace = "/"
+	}
+	handle := func() {
 		socket, ok := c.sockets.getByNsp(header.Namespace)
 
 		if header.Type == parser.PacketTypeConnect && !ok {
@@ -107,7 +111,14 @@ func (c *serverConn) onParserFinish(header *parser.PacketHeader, eventName strin
 			c.debug.Log("Invalid state", "packet type", header.Type)
 			c.close()
 		}
-	}()
+	}
+	if isAckPacket(header) {
+		// Acknowledgements have their own queue: a handler may wait for one.
+		c.ackQueues.add(header.Namespace, handle)
+		return
+	}
+	// Handle the packets in order (the CONNECT packet first, then the events in the order they were sent).
+	c.packetQueues.add(header.Namespace, handle)
 }
 
 func (c *serverConn) connect(header *parser.PacketHeader, decode parser.Decode) {

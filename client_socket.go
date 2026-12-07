@@ -9,7 +9,6 @@ import (
 
 	"github.com/hhuuson97/socket.io-go/internal/sync"
 
-	"github.com/fatih/structs"
 	"github.com/hhuuson97/socket.io-go/adapter"
 	eioparser "github.com/hhuuson97/socket.io-go/engine.io/parser"
 	"github.com/hhuuson97/socket.io-go/parser"
@@ -308,19 +307,21 @@ func (s *clientSocket) sendConnectPacket(authData any) {
 	var v any
 	pid, ok := s.pid()
 	if ok {
-		m := make(map[string]any)
-		m["pid"] = pid
 		lastOffset, _ := s.lastOffset()
-		m["offset"] = lastOffset
-
+		m := map[string]any{
+			"pid":    pid,
+			"offset": lastOffset,
+		}
+		// Like the JS client (Object.assign({ pid, offset }, auth)),
+		// the fields of the authentication data are merged into the recovery fields.
 		if authData != nil {
-			a := structs.New(&authData)
-			a.TagName = "json"
-			for k, v := range a.Map() {
-				m[k] = v
+			err := mergeAuthFields(m, authData)
+			if err != nil {
+				s.debug.Log("Authentication data couldn't be merged with the recovery fields:", err)
 			}
 		}
-		v = m
+		// The parser expects a pointer.
+		v = &m
 	} else if authData != nil {
 		v = &authData
 	}
@@ -328,6 +329,23 @@ func (s *clientSocket) sendConnectPacket(authData any) {
 	// This function is called from onOpen, and onOpen can be called via `Manager.openHandlers`.
 	// We fire a seperate goroutine because eioMu is locked inside `Manager.Connect`, which indirectly calls this method.
 	go s.sendControlPacket(parser.PacketTypeConnect, v)
+}
+
+// Copies the fields of authData (which must encode to a JSON object) into m.
+func mergeAuthFields(m map[string]any, authData any) error {
+	data, err := json.Marshal(authData)
+	if err != nil {
+		return err
+	}
+	var fields map[string]any
+	err = json.Unmarshal(data, &fields)
+	if err != nil {
+		return fmt.Errorf("the authentication data is not a JSON object: %w", err)
+	}
+	for k, v := range fields {
+		m[k] = v
+	}
+	return nil
 }
 
 func (s *clientSocket) onPacket(header *parser.PacketHeader, eventName string, decode parser.Decode) {
@@ -406,9 +424,14 @@ func (s *clientSocket) onConnect(_ *parser.PacketHeader, decode parser.Decode) {
 
 	s.setID(SocketID(v.SID))
 
+	// The state changes and the buffered packets are sent atomically (see _sendBuffers),
+	// so that a packet emitted meanwhile is neither sent before them nor left in the buffer.
+	s.sendBufferMu.Lock()
 	s.stateMu.Lock()
 	s.state = clientSocketConnStateConnected
 	s.stateMu.Unlock()
+	s.flushSendBuffer()
+	s.sendBufferMu.Unlock()
 
 	s.debug.Log("Socket connected")
 
@@ -456,7 +479,7 @@ func (s *clientSocket) emitBuffered() {
 			s.sendAckPacket(ackID, values)
 		}
 
-		hasAckFunc := s.callEvent(event.handler, event.header, event.values, sendAck)
+		hasAckFunc := s.callEvent(event.handler, event.header, event.values, event.offset, sendAck)
 
 		if event.header.ID != nil {
 			mu.Lock()
@@ -480,8 +503,10 @@ func (s *clientSocket) emitBuffered() {
 	}
 	s.receiveBuffer = nil
 
-	s.sendBufferMu.Lock()
-	defer s.sendBufferMu.Unlock()
+}
+
+// Sends the packets emitted before the socket was connected. sendBufferMu must be held.
+func (s *clientSocket) flushSendBuffer() {
 	if len(s.sendBuffer) != 0 {
 		packets := make([]*eioparser.Packet, len(s.sendBuffer))
 		for i := range packets {
@@ -535,6 +560,56 @@ type clientEvent struct {
 	handler *eventHandler
 	header  *parser.PacketHeader
 	values  []reflect.Value
+	// The offset appended by the server for connection state recovery. Empty if there is none.
+	offset string
+}
+
+var anyType = reflect.TypeOf((*any)(nil)).Elem()
+
+// Decodes the arguments of an event for the given handler.
+//
+// When connection state recovery is enabled (the server gave us a private session ID),
+// the server appends the offset of the packet after the arguments of the event.
+// One more value is decoded at that position to catch it, so the handler's own arguments are left untouched.
+// The offset comes right after the data arguments: before the acknowledgement function, if the handler has one,
+// since an acknowledgement function is not part of the payload.
+func (s *clientSocket) decodeEventArgs(handler *eventHandler, decode parser.Decode) (values []reflect.Value, offset string, err error) {
+	_, recovery := s.pid()
+	if !recovery {
+		values, err = decode(handler.inputArgs...)
+		return
+	}
+
+	dataArgs := len(handler.inputArgs)
+	hasAck, _ := handler.ack()
+	if hasAck {
+		dataArgs--
+	}
+	types := make([]reflect.Type, 0, len(handler.inputArgs)+1)
+	types = append(types, handler.inputArgs[:dataArgs]...)
+	types = append(types, anyType)
+	types = append(types, handler.inputArgs[dataArgs:]...)
+
+	values, err = decode(types...)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(values) != len(types) {
+		return nil, "", fmt.Errorf("sio: onEvent: invalid number of arguments")
+	}
+
+	offsetValue := values[dataArgs]
+	if offsetValue.Kind() == reflect.Ptr && !offsetValue.IsNil() {
+		offsetValue = offsetValue.Elem()
+	}
+	if offsetValue.IsValid() && offsetValue.CanInterface() {
+		if o, ok := offsetValue.Interface().(string); ok {
+			offset = o
+		}
+	}
+
+	values = append(values[:dataArgs:dataArgs], values[dataArgs+1:]...)
+	return values, offset, nil
 }
 
 type ackSendFunc = func(id uint64, values []reflect.Value)
@@ -545,7 +620,7 @@ func (s *clientSocket) onEvent(
 	decode parser.Decode,
 	sendAck ackSendFunc,
 ) (hasAckFunc bool) {
-	values, err := decode(handler.inputArgs...)
+	values, offset, err := s.decodeEventArgs(handler, decode)
 	if err != nil {
 		s.onError(wrapInternalError(err))
 		return
@@ -566,7 +641,7 @@ func (s *clientSocket) onEvent(
 	connected := s.state == clientSocketConnStateConnected
 	s.stateMu.RUnlock()
 	if connected {
-		return s.callEvent(handler, header, values, sendAck)
+		return s.callEvent(handler, header, values, offset, sendAck)
 	} else {
 		s.receiveBufferMu.Lock()
 		defer s.receiveBufferMu.Unlock()
@@ -574,6 +649,7 @@ func (s *clientSocket) onEvent(
 			handler: handler,
 			header:  header,
 			values:  values,
+			offset:  offset,
 		})
 	}
 	return
@@ -583,15 +659,14 @@ func (s *clientSocket) callEvent(
 	handler *eventHandler,
 	header *parser.PacketHeader,
 	values []reflect.Value,
+	offset string,
 	sendAck ackSendFunc,
 ) (hasAckFunc bool) {
 	// Set the lastOffset before calling the handler.
 	// An error can occur when the handler gets called,
 	// and we can miss setting the lastOffset.
-	_, ok := s.pid()
-	if ok && len(values) > 0 && values[len(values)-1].Kind() == reflect.String {
-		s.setLastOffset(values[len(values)-1].String())
-		values = values[:len(values)-1] // Remove offset
+	if offset != "" {
+		s.setLastOffset(offset)
 	}
 
 	ack, _ := handler.ack()
@@ -848,13 +923,22 @@ func (s *clientSocket) _sendBuffers(volatile, forceSend bool, ackID *uint64, buf
 			}
 		}
 
-		s.stateMu.RLock()
-		sendImmediately := s.state == clientSocketConnStateConnected || s.state == clientSocketConnStateConnectPending
-		s.stateMu.RUnlock()
-		if sendImmediately || forceSend {
+		// Like the JS client, packets are only sent once the socket is connected (CONNECT packets are forced).
+		// Otherwise, a packet emitted while connecting could be sent before the CONNECT packet,
+		// and the server would close the connection.
+		if forceSend {
 			s.manager.packet(packets...)
+			return
+		}
+
+		s.sendBufferMu.Lock()
+		s.stateMu.RLock()
+		sendImmediately := s.state == clientSocketConnStateConnected
+		s.stateMu.RUnlock()
+		if sendImmediately {
+			s.manager.packet(packets...)
+			s.sendBufferMu.Unlock()
 		} else if !volatile {
-			s.sendBufferMu.Lock()
 			buffers := make([]sendBufferItem, len(packets))
 			for i := range buffers {
 				buffers[i] = sendBufferItem{
@@ -865,6 +949,7 @@ func (s *clientSocket) _sendBuffers(volatile, forceSend bool, ackID *uint64, buf
 			s.sendBuffer = append(s.sendBuffer, buffers...)
 			s.sendBufferMu.Unlock()
 		} else {
+			s.sendBufferMu.Unlock()
 			s.debug.Log("Packet is discarded")
 		}
 	}
@@ -887,8 +972,15 @@ func (s *clientSocket) onClose(reason Reason) {
 	s.debug.Log("Going to close the socket. Reason", reason)
 
 	s.stateMu.Lock()
+	// The socket can be closed both by a DISCONNECT packet and by the closing of the connection:
+	// the disconnect handlers must only be called once.
+	alreadyClosed := s.state == clientSocketConnStateDisconnected
 	s.state = clientSocketConnStateDisconnected
 	s.stateMu.Unlock()
+	if alreadyClosed {
+		s.debug.Log("The socket is already closed")
+		return
+	}
 	s.setID("")
 	s.disconnectHandlers.forEach(func(handler *ClientSocketDisconnectFunc) { (*handler)(reason) }, true)
 }

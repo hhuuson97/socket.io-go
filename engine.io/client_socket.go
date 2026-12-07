@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	gosync "sync"
 	"time"
 
 	"github.com/hhuuson97/socket.io-go/internal/sync"
@@ -55,6 +56,9 @@ type clientSocket struct {
 	closeChan chan struct{}
 	closeOnce sync.Once
 
+	// The transports that were closed (see transportCloseHandler).
+	closedTransports gosync.Map
+
 	testWaitUpgrade bool
 	debug           Debugger
 }
@@ -99,7 +103,7 @@ func (s *clientSocket) connect(transports []string) (err error) {
 			return
 		}
 		s.debug.Log("Transport is set to", name)
-		c.Set(s.onPacket, s.onTransportClose)
+		c.Set(s.onPacket, s.transportCloseHandler(s.transport))
 
 		var hr *parser.HandshakeResponse
 		hr, err = s.transport.Handshake()
@@ -269,16 +273,39 @@ func (s *clientSocket) finishUpgradeTo(t ClientTransport, c *transport.Callbacks
 		return
 	}
 
-	c.Set(s.onPacket, s.onTransportClose)
+	s.transportMu.RLock()
+	old := s.transport
+	s.transportMu.RUnlock()
+
+	// Stop the old transport before sending the upgrade packet. For polling, this waits for the poll
+	// in progress, whose packets are handled first (the server ends it with a NOOP packet).
+	// Otherwise the server could answer the upgrade packet with a CLOSE packet in that poll,
+	// which would close the new transport.
+	// This is done without holding transportMu: handling those packets may send packets (e.g. pong).
+	old.Discard()
+
+	c.Set(s.onPacket, s.transportCloseHandler(t))
 
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
 
-	old := s.transport
+	// The socket may have been closed while the old transport was being discarded,
+	// or the old transport may have been closed (e.g. by the server). In the latter case,
+	// onTransportClose closes the socket: it only ignores the closing of a replaced transport.
+	_, oldClosed := s.closedTransports.Load(old)
+	select {
+	case <-s.closeChan:
+		t.Close()
+		return
+	default:
+		if oldClosed {
+			t.Close()
+			return
+		}
+	}
+
+	s.closedTransports.Delete(old)
 	s.transport = t
-
-	old.Discard()
-
 	t.Send(p)
 	s.debug.Log("upgradeTo", "upgraded to", t.Name())
 	// Don't block
@@ -325,6 +352,15 @@ func (s *clientSocket) handlePacket(packet *parser.Packet) {
 func (s *clientSocket) onError(err error) {
 	if err != nil {
 		s.callbacks.OnError(err)
+	}
+}
+
+// Returns the close callback of the transport t. It records that t was closed,
+// before onTransportClose handles it asynchronously.
+func (s *clientSocket) transportCloseHandler(t ClientTransport) func(name string, err error) {
+	return func(name string, err error) {
+		s.closedTransports.Store(t, struct{}{})
+		s.onTransportClose(name, err)
 	}
 }
 

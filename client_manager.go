@@ -36,6 +36,10 @@ type (
 		// Default: 5 seconds
 		ReconnectionDelayMax *time.Duration
 
+		// How long to wait for the connection to be established before giving up.
+		// Default: 20 seconds
+		Timeout *time.Duration
+
 		// Used in the exponential backoff jitter when reconnecting.
 		// This value is required to be between 0 and 1
 		//
@@ -63,6 +67,11 @@ type (
 		eioPacketQueue *packetQueue
 		eioMu          sync.RWMutex
 
+		timeout time.Duration
+		// Closed by Close to abort the connection attempt in progress (nil if there is none).
+		dialAbort   chan struct{}
+		dialAbortMu sync.Mutex
+
 		// This mutex is used for protecting parser from concurrent calls.
 		// Due to the modular and concurrent nature of Engine.IO,
 		// we should use a mutex to ensure that the Engine.IO doesn't access
@@ -77,6 +86,9 @@ type (
 		randomizationFactor  float32
 
 		sockets *clientSocketStore
+		// Received packets are handled in order, with a queue per namespace.
+		packetQueues serialQueues
+		ackQueues    serialQueues
 		// For testing purposes
 		onNewSocket func(socket *clientSocket)
 
@@ -100,6 +112,7 @@ type (
 )
 
 const (
+	DefaultTimeout                      = 20 * time.Second
 	DefaultReconnectionDelay            = 1 * time.Second
 	DefaultReconnectionDelayMax         = 5 * time.Second
 	DefaultRandomizationFactor  float32 = 0.5
@@ -154,6 +167,12 @@ func NewManager(url string, config *ManagerConfig) *Manager {
 		io.reconnectionDelayMax = *config.ReconnectionDelayMax
 	} else {
 		io.reconnectionDelayMax = DefaultReconnectionDelayMax
+	}
+
+	if config.Timeout != nil {
+		io.timeout = *config.Timeout
+	} else {
+		io.timeout = DefaultTimeout
 	}
 
 	if config.RandomizationFactor != nil {
@@ -229,7 +248,21 @@ func (m *Manager) onParserFinish(header *parser.PacketHeader, eventName string, 
 	if !ok {
 		return
 	}
-	go socket.onPacket(header, eventName, decode)
+	if isAckPacket(header) {
+		// Acknowledgements have their own queue: a handler may wait for one.
+		m.ackQueues.add(header.Namespace, func() {
+			socket.onPacket(header, eventName, decode)
+		})
+		return
+	}
+	// Handle the packets in order (the CONNECT packet first, then the events in the order they were sent).
+	m.packetQueues.add(header.Namespace, func() {
+		socket.onPacket(header, eventName, decode)
+	})
+}
+
+func isAckPacket(header *parser.PacketHeader) bool {
+	return header.Type == parser.PacketTypeAck || header.Type == parser.PacketTypeBinaryAck
 }
 
 func (m *Manager) packet(packets ...*eioparser.Packet) {
@@ -326,6 +359,13 @@ func (m *Manager) Close() {
 	m.skipReconnectMu.Lock()
 	m.skipReconnect = true
 	m.skipReconnectMu.Unlock()
+
+	m.dialAbortMu.Lock()
+	if m.dialAbort != nil {
+		close(m.dialAbort)
+		m.dialAbort = nil
+	}
+	m.dialAbortMu.Unlock()
 
 	m.onClose(ReasonForcedClose, nil)
 

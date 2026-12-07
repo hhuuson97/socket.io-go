@@ -1,6 +1,8 @@
 package sio
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -27,6 +29,9 @@ func (m *Manager) connected() bool {
 	return m.state == clientConnStateConnected
 }
 
+// Returned by connect when Close is called while connecting.
+var errConnectAborted = errors.New("sio: connection aborted by Close")
+
 func (m *Manager) connect(recursed bool) (err error) {
 	// recursed = Is this the first time we're running the connect method?
 	// In other words: are we recursing?
@@ -47,8 +52,18 @@ func (m *Manager) connect(recursed bool) (err error) {
 	m.state = clientConnStateConnecting
 	m.stateMu.Unlock()
 
-	m.eioMu.Lock()
-	defer m.eioMu.Unlock()
+	// Close aborts the connection attempt by closing this channel.
+	abort := make(chan struct{})
+	m.dialAbortMu.Lock()
+	m.dialAbort = abort
+	m.dialAbortMu.Unlock()
+	defer func() {
+		m.dialAbortMu.Lock()
+		if m.dialAbort == abort {
+			m.dialAbort = nil
+		}
+		m.dialAbortMu.Unlock()
+	}()
 
 	var (
 		active   = true
@@ -84,15 +99,24 @@ func (m *Manager) connect(recursed bool) (err error) {
 		},
 	}
 
-	_eio, err := eio.Dial(m.url, &callbacks, &m.eioConfig)
+	// Dial without holding a lock: it can take a long time, and Close must not wait for it.
+	_eio, err := m.dial(&callbacks, abort)
 	if err != nil {
+		activeMu.Lock()
+		active = false // Ignore the callbacks of a connection that completes too late.
+		activeMu.Unlock()
 		m.resetParser()
 		m.stateMu.Lock()
 		m.state = clientConnStateDisconnected
 		m.stateMu.Unlock()
-		m.errorHandlers.forEach(func(handler *ManagerErrorFunc) { (*handler)(err) }, true)
+		if err != errConnectAborted {
+			m.errorHandlers.forEach(func(handler *ManagerErrorFunc) { (*handler)(err) }, true)
+		}
 		return err
 	}
+
+	m.eioMu.Lock()
+	defer m.eioMu.Unlock()
 
 	m.stateMu.Lock()
 	m.state = clientConnStateConnected
@@ -118,6 +142,49 @@ func (m *Manager) connect(recursed bool) (err error) {
 	go m.eioPacketQueue.pollAndSend(_eio)
 	m.openHandlers.forEach(func(handler *ManagerOpenFunc) { (*handler)() }, true)
 	return
+}
+
+// Dials the Engine.IO connection. Gives up after m.timeout, or when abort is closed.
+func (m *Manager) dial(callbacks *eio.Callbacks, abort chan struct{}) (eio.ClientSocket, error) {
+	type result struct {
+		socket eio.ClientSocket
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		socket, err := eio.Dial(m.url, callbacks, &m.eioConfig)
+		done <- result{socket, err}
+	}()
+
+	// If we give up, close the connection in case it is established later.
+	closeLater := func() {
+		go func() {
+			if r := <-done; r.socket != nil {
+				r.socket.Close()
+			}
+		}()
+	}
+
+	timer := time.NewTimer(m.timeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		select {
+		case <-abort: // Close was called at the same time.
+			if r.socket != nil {
+				r.socket.Close()
+			}
+			return nil, errConnectAborted
+		default:
+		}
+		return r.socket, r.err
+	case <-timer.C:
+		closeLater()
+		return nil, fmt.Errorf("sio: connection timeout (%s)", m.timeout)
+	case <-abort:
+		closeLater()
+		return nil, errConnectAborted
+	}
 }
 
 func (m *Manager) reconnect(recursed bool) {

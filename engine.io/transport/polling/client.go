@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/hhuuson97/socket.io-go/internal/sync"
@@ -26,8 +27,19 @@ type ClientTransport struct {
 
 	callbacks *transport.Callbacks
 	pollExit  chan any
-	once      sync.Once
+	exitOnce  sync.Once
+	// Separate from exitOnce: the transport can be closed while it is being discarded
+	// (e.g. the socket is closed during an upgrade), and the server must be told.
+	once sync.Once
+
+	// Closed when Run returns.
+	runDone chan struct{}
+	running atomic.Bool
 }
+
+// The maximum duration Discard waits for the poll in progress to complete.
+// The server ends it quickly by sending a NOOP packet when it receives the upgrade probe.
+const discardTimeout = 5 * time.Second
 
 func NewClientTransport(
 	callbacks *transport.Callbacks,
@@ -43,6 +55,7 @@ func NewClientTransport(
 		httpClient:      httpClient,
 		callbacks:       callbacks,
 		pollExit:        make(chan any),
+		runDone:         make(chan struct{}),
 	}
 }
 
@@ -87,6 +100,9 @@ func (t *ClientTransport) Handshake() (hr *parser.HandshakeResponse, err error) 
 }
 
 func (t *ClientTransport) Run() {
+	t.running.Store(true)
+	defer close(t.runDone)
+
 	if t.initialPacket != nil {
 		t.callbacks.OnPacket(t.initialPacket)
 		// Set to nil for garbage collection.
@@ -211,22 +227,36 @@ func (t *ClientTransport) Send(packets ...*parser.Packet) {
 	}
 }
 
+// Discard stops polling. Like pausing the polling transport in the JS client before an upgrade,
+// it waits until the poll in progress has completed and its packets have been handled:
+// the server may send packets (and, once it receives the upgrade packet, a CLOSE packet)
+// in the response of that poll.
 func (t *ClientTransport) Discard() {
-	t.once.Do(func() {
-		close(t.pollExit)
-	})
+	t.exitPolling()
+
+	if !t.running.Load() {
+		return
+	}
+	select {
+	case <-t.runDone:
+	case <-time.After(discardTimeout):
+	}
 }
 
 func (t *ClientTransport) close(err error) {
 	t.once.Do(func() {
 		defer t.callbacks.OnClose(t.Name(), err)
-		close(t.pollExit)
+		t.exitPolling()
 
 		p, err := parser.NewPacket(parser.PacketTypeClose, false, nil)
 		if err == nil {
 			go t.Send(p)
 		}
 	})
+}
+
+func (t *ClientTransport) exitPolling() {
+	t.exitOnce.Do(func() { close(t.pollExit) })
 }
 
 func (t *ClientTransport) Close() {

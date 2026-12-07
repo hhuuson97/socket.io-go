@@ -37,7 +37,8 @@ type (
 	// right function signature that matches with adapter's
 	// `SocketStore`.
 	adapterSocketStore struct {
-		store *nspSocketStore
+		namespace string
+		store     *nspSocketStore
 	}
 
 	handlerStore[T comparable] struct {
@@ -73,8 +74,8 @@ func newNspSocketStore() *nspSocketStore {
 	return &nspSocketStore{sockets: make(map[SocketID]ServerSocket)}
 }
 
-func newAdapterSocketStore(store *nspSocketStore) *adapterSocketStore {
-	return &adapterSocketStore{store: store}
+func newAdapterSocketStore(namespace string, store *nspSocketStore) *adapterSocketStore {
+	return &adapterSocketStore{namespace: namespace, store: store}
 }
 
 func newHandlerStore[T comparable]() *handlerStore[T] {
@@ -216,6 +217,16 @@ func (s *nspStore) get(name string) (nsp *Namespace, ok bool) {
 	return
 }
 
+func (s *nspStore) getAll() []*Namespace {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nsps := make([]*Namespace, 0, len(s.nsps))
+	for _, nsp := range s.nsps {
+		nsps = append(nsps, nsp)
+	}
+	return nsps
+}
+
 func (s *nspStore) remove(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,6 +277,9 @@ func (s *nspSocketStore) remove(sid SocketID) {
 }
 
 // Send Engine.IO packets to a specific socket.
+// Implements adapter.NamespaceProvider.
+func (s *adapterSocketStore) Namespace() string { return s.namespace }
+
 func (s *adapterSocketStore) SendBuffers(sid SocketID, buffers [][]byte) (ok bool) {
 	return s.store.sendBuffers(sid, buffers)
 }

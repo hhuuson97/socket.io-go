@@ -6,6 +6,7 @@ This is a [Socket.IO](https://socket.io) library for Go.
 
 - When doing a server side emit, ack callback cannot be given.
 - Dynamic namespaces feature is not supported.
+- The Redis stream adapter only uses the stream: broadcasts with an acknowledgement, `FetchSockets`, `ServerSideEmit` and `ServerCount` don't go across servers (see [Redis stream adapter](#redis-stream-adapter)).
 
 ### Compatibility table
 
@@ -67,6 +68,44 @@ JSON serialization is highly customizable. Under the `parser/json/serializer` di
 | [sonic](https://github.com/bytedance/sonic) |                                                           | [README.md](parser/json/serializer/sonic/README.md)   |
 | `fast`                                      | Conditionally uses sonic or go-json.                      | [README.md](parser/json/serializer/fast/README.md)    |
 
+### Redis stream adapter
+
+To run several servers behind a load balancer, share packets between them through a Redis stream.
+
+The adapter uses the format of [@socket.io/redis-streams-adapter](https://github.com/socketio/socket.io-redis-streams-adapter) (0.3.x), so socket.io-go servers and Node.js servers can be part of the same cluster. The defaults are the same (stream `socket.io`, session keys `sio:session:<pid>`); Node.js servers must use a single stream (`streamCount: 1`, the default).
+
+```go
+redisClient := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+
+config := &sio.ServerConfig{
+    AdapterCreator: adapter.NewRedisStreamAdapterCreator(redisClient, &adapter.RedisStreamAdapterOptions{
+        // Must match ServerConnectionStateRecovery.Enabled.
+        ConnectionStateRecovery:  true,
+        MaxDisconnectionDuration: 2 * time.Minute,
+    }),
+}
+config.ServerConnectionStateRecovery.Enabled = true
+config.ServerConnectionStateRecovery.MaxDisconnectionDuration = 2 * time.Minute
+```
+
+- Broadcasts (`Emit`, `To(room).Emit`, ...), `SocketsJoin`, `SocketsLeave` and `DisconnectSockets` reach the clients of every server, Go and Node.js.
+- With connection state recovery, the offset of a packet is the ID of its stream entry. A session persisted by any server (Go or Node.js) can be restored by any other server.
+- Broadcasts with an acknowledgement, `FetchSockets`, `ServerSideEmit` and `ServerCount` only act on the current server (Node.js servers use Redis pub/sub for these, which this adapter doesn't implement).
+- `Server.Close` stops the adapter. The Redis client is not closed; it belongs to the caller.
+
+See [examples/chat_redis_stream](examples/chat_redis_stream) for a complete example.
+
 ## Contributing
 
 Contributions are very welcome. Please read [this page](CONTRIBUTING.md).
+
+### Tests
+
+```sh
+make test           # Unit tests
+make test-interop   # Interoperability tests against the official JavaScript client (needs Node.js >= 18.15)
+```
+
+The interoperability tests ([interop](interop)) start socket.io-go servers sharing a Redis stream adapter, and run test cases written with [socket.io-client](https://www.npmjs.com/package/socket.io-client) against them: acknowledgements, binary data, both transports, broadcasts and rooms across servers, namespace isolation and connection state recovery (on the same and on another server). They use an in-process [miniredis](https://github.com/alicebob/miniredis) unless `REDIS_ADDR` is set.
+
+They also test the Go client against a server built with the official [socket.io](https://www.npmjs.com/package/socket.io) package ([interop/js/server.mjs](interop/js/server.mjs)), and a cluster made of a socket.io-go server and a Node.js server using [@socket.io/redis-streams-adapter](https://www.npmjs.com/package/@socket.io/redis-streams-adapter) on the same Redis stream ([interop/js/cluster.test.mjs](interop/js/cluster.test.mjs)): broadcasts (including binary data), rooms, `socketsJoin`, `disconnectSockets`, namespace isolation and connection state recovery in both directions.

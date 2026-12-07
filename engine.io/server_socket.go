@@ -110,6 +110,14 @@ func (s *serverSocket) upgradeTo(t ServerTransport, c *transport.Callbacks) {
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
 
+	// The socket may have been closed during the upgrade.
+	select {
+	case <-s.closeChan:
+		t.Close()
+		return
+	default:
+	}
+
 	old := s.transport
 	s.transport = t
 	old.Discard()
