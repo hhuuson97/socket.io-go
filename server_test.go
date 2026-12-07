@@ -492,6 +492,10 @@ func TestServer(t *testing.T) {
 			})
 		})
 
+		var (
+			hs   *http.Server // The restarted server.
+			hsMu sync.Mutex
+		)
 		socket.OnceConnect(func() {
 			manager.OnReconnect(func(attempt uint32) {
 				socket.Emit("ev", "payload")
@@ -500,19 +504,30 @@ func TestServer(t *testing.T) {
 			go func() {
 				ts.Close()
 				time.Sleep(5000 * time.Millisecond)
-				hs := http.Server{
+				hsMu.Lock()
+				defer hsMu.Unlock()
+				hs = &http.Server{
 					Addr:    ts.Listener.Addr().String(),
 					Handler: io,
 				}
-				err := hs.ListenAndServe()
-				if err != nil && err != http.ErrServerClosed {
-					panic(err)
-				}
+				go func() {
+					err := hs.ListenAndServe()
+					if err != nil && err != http.ErrServerClosed {
+						panic(err)
+					}
+				}()
 			}()
 		})
 		socket.Connect()
 
 		tw.WaitTimeout(t, 20*time.Second)
+		// Stop the client (otherwise it keeps reconnecting during the other tests) and the restarted server.
+		socket.Disconnect()
+		hsMu.Lock()
+		if hs != nil {
+			hs.Close()
+		}
+		hsMu.Unlock()
 		close()
 	})
 
@@ -544,7 +559,9 @@ func TestServer(t *testing.T) {
 		io, _, manager, close := newTestServerAndClient(
 			t,
 			nil,
-			nil,
+			// The client may see the transport close before the DISCONNECT packet,
+			// and would then reconnect (and be disconnected again).
+			&ManagerConfig{NoReconnection: true},
 		)
 		tw := utils.NewTestWaiter(1)
 		socket := manager.Socket("/", nil)
@@ -595,12 +612,15 @@ func TestServer(t *testing.T) {
 		socket := manager.Socket("/", nil)
 
 		io.OnConnection(func(socket ServerSocket) {
-			socket.Timeout(1*time.Nanosecond).Emit("echo", 42, func(err error, n int) {
+			socket.Timeout(10*time.Millisecond).Emit("echo", 42, func(err error, n int) {
 				assert.NotNil(t, err)
 				tw.Done()
 			})
 		})
+		// Acknowledge too late. (The JS test uses timeout(0), which fires before any I/O in Node.js.
+		// There is no such guarantee in Go: a tiny timeout could lose to a fast acknowledgement.)
 		socket.OnEvent("echo", func(n int, ack func(int)) {
+			time.Sleep(100 * time.Millisecond)
 			ack(n)
 		})
 		socket.Connect()

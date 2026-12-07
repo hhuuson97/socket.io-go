@@ -404,6 +404,11 @@ func (s *Server) maybeUpgrade(
 
 	done := make(chan struct{})
 	once := new(sync.Once)
+	// Closed when the upgrade is over (done, failed or timed out).
+	upgradeEnded := make(chan struct{})
+	endOnce := new(sync.Once)
+	endUpgrade := func() { endOnce.Do(func() { close(upgradeEnded) }) }
+	probeOnce := new(sync.Once)
 
 	onPacket := func(packet *parser.Packet) {
 		s.debug.Log("Packet received", packet)
@@ -416,16 +421,16 @@ func (s *Server) maybeUpgrade(
 			}
 			t.Send(pong)
 
-			// Force a polling cycle to ensure a fast upgrade.
-			noop, err := parser.NewPacket(parser.PacketTypeNoop, false, nil)
-			if err != nil {
-				return
-			}
-			go socket.Send(noop)
+			// Like the JS server: force polling cycles until the client sends the upgrade packet.
+			// The client waits for its poll in progress to complete before sending the upgrade packet,
+			// and that poll may have started after a single NOOP packet was sent.
+			probeOnce.Do(func() { go s.sendNoopsUntil(socket, upgradeEnded) })
 		case parser.PacketTypeUpgrade:
 			once.Do(func() { close(done) })
+			endUpgrade()
 			socket.upgradeTo(t, c)
 		default:
+			endUpgrade()
 			t.Close()
 			socket.onError(wrapInternalError(fmt.Errorf("upgrade failed: invalid packet received: packet type: %d", packet.Type)))
 			return
@@ -477,12 +482,37 @@ func (s *Server) maybeUpgrade(
 		case <-done:
 			s.debug.Log("`done` triggered")
 		case <-time.After(s.upgradeTimeout):
+			endUpgrade()
 			t.Close()
 			socket.onError(fmt.Errorf("eio: upgrade failed: %w", errUpgradeTimeoutExceeded))
 		}
 	}()
 
 	t.PostHandshake(nil)
+}
+
+// The interval between the NOOP packets sent during an upgrade, like in the JS server.
+const upgradeNoopInterval = 100 * time.Millisecond
+
+func (s *Server) sendNoopsUntil(socket *serverSocket, stop <-chan struct{}) {
+	noop, err := parser.NewPacket(parser.PacketTypeNoop, false, nil)
+	if err != nil {
+		return
+	}
+	ticker := time.NewTicker(upgradeNoopInterval)
+	defer ticker.Stop()
+	for {
+		// Only polling needs a NOOP packet to complete a poll.
+		if socket.TransportName() != "polling" {
+			return
+		}
+		socket.Send(noop)
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (s *Server) IsClosed() bool {

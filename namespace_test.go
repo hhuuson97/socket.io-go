@@ -373,10 +373,12 @@ func TestNamespace(t *testing.T) {
 			socket.sendBuffers = func(volatile, forceSend bool, ackID *uint64, buffers ...[]byte) {}
 		}
 		tw := utils.NewTestWaiter(1)
+		// The client reconnects, and is closed again.
+		done := sync.OnceFunc(func() { tw.Done() })
 
 		socket := manager.Socket("/", nil)
 		socket.OnDisconnect(func(reason Reason) {
-			tw.Done()
+			done()
 		})
 		socket.Connect()
 
@@ -406,7 +408,8 @@ func TestNamespace(t *testing.T) {
 		socket2.OnConnect(func() {
 			io.Except(Room(socket2.ID())).Emit("a")
 		})
-		socket1.Connect()
+		// socket1 uses another connection: it must be connected before the emit.
+		connectAndWait(t, socket1)
 		socket2.Connect()
 
 		tw.WaitTimeout(t, utils.DefaultTestWaitTimeout)
@@ -434,7 +437,8 @@ func TestNamespace(t *testing.T) {
 		socket2.OnConnect(func() {
 			nsp.Except(Room(socket2.ID())).Emit("a")
 		})
-		socket1.Connect()
+		// socket1 uses another connection: it must be connected before the emit.
+		connectAndWait(t, socket1)
 		socket2.Connect()
 
 		tw.WaitTimeout(t, utils.DefaultTestWaitTimeout)
@@ -465,7 +469,8 @@ func TestNamespace(t *testing.T) {
 				nsp.Except("room1").Emit("a")
 			})
 		})
-		socket1.Connect()
+		// socket1 uses another connection: it must be connected before the broadcast.
+		connectAndWait(t, socket1)
 		socket2.Connect()
 		socket2.Emit("broadcast")
 
@@ -634,9 +639,10 @@ func TestNamespace(t *testing.T) {
 			tw.Done("test connection")
 		})
 
-		socket1.Connect()
-		socket2.Connect()
+		// socket2 uses another connection: socket1 must be connected before the broadcast.
+		connectAndWait(t, socket1)
 		socket3.Connect()
+		socket2.Connect()
 
 		tw.WaitTimeout(t, utils.DefaultTestWaitTimeout)
 		time.Sleep(200 * time.Millisecond)
@@ -696,10 +702,13 @@ func TestNamespace(t *testing.T) {
 			tw.Done("socket2 b")
 		})
 
+		// socket2 uses another connection: wait until socket1 has joined before emitting.
+		// (The packets of a socket are handled in order: when "test" is joined, "woot" is too.)
 		socket1.Emit("join", "woot")
-		socket1.Emit("join", "test")
-		socket2.Emit("join", "third", func() {
-			socket2.Emit("emit")
+		socket1.Emit("join", "test", func() {
+			socket2.Emit("join", "third", func() {
+				socket2.Emit("emit")
+			})
 		})
 
 		io.OnConnection(func(socket ServerSocket) {
@@ -734,10 +743,12 @@ func TestNamespace(t *testing.T) {
 		tw.Add("socket2 a")
 		tw.Add("socket3 b")
 
+		// socket2 uses another connection: wait until it has joined before broadcasting.
 		socket1.Emit("join", "woot")
-		socket2.Emit("join", "test")
-		socket3.Emit("join", "test", func() {
-			socket3.Emit("broadcast")
+		socket2.Emit("join", "test", func() {
+			socket3.Emit("join", "test", func() {
+				socket3.Emit("broadcast")
+			})
 		})
 
 		socket1.OnEvent("a", func() {
@@ -907,7 +918,8 @@ func TestNamespace(t *testing.T) {
 		socket2.OnConnect(func() {
 			socket3.Emit("exclude", socket2.ID())
 		})
-		socket1.Connect()
+		// The sockets use different connections: socket1 must be connected before the broadcast.
+		connectAndWait(t, socket1)
 		socket2.Connect()
 		socket3.Connect()
 
@@ -944,8 +956,12 @@ func TestNamespace(t *testing.T) {
 				socket.Broadcast().Except("room1").Emit("a")
 			})
 		})
-		socket2.Emit("join", "room1", func() {
-			socket3.Emit("broadcast")
+		// The sockets use different connections: wait until socket1 is connected
+		// and socket2 has joined before broadcasting.
+		socket1.Emit("join", "other", func() {
+			socket2.Emit("join", "room1", func() {
+				socket3.Emit("broadcast")
+			})
 		})
 
 		socket1.Connect()

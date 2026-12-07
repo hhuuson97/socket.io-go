@@ -1,7 +1,6 @@
 package sio
 
 import (
-	"fmt"
 	"net/http"
 	"time"
 
@@ -286,10 +285,14 @@ func (s *Server) IsClosed() bool {
 
 // Shut down the server. Server cannot be restarted once it is closed.
 func (s *Server) Close() error {
-	fmt.Print("io server shutdown")
 	for _, _socket := range s.Sockets() {
 		socket := _socket.(*serverSocket)
 		socket.onClose(ReasonServerShuttingDown)
 	}
-	return s.eio.Close()
+	err := s.eio.Close()
+	// Close the adapters after the sockets, since closing a socket may persist its session through the adapter.
+	for _, nsp := range s.namespaces.getAll() {
+		nsp.adapter.Close()
+	}
+	return err
 }

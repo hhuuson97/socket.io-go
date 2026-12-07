@@ -57,7 +57,9 @@ func (t *ClientTransport) Handshake() (hr *parser.HandshakeResponse, err error) 
 		t.url.Scheme = "http"
 	}
 
-	_, session, err := t.dialer.Dial(context.Background(), t.url.String(), t.requestHeader.Header())
+	ctx, cancel := context.WithTimeout(context.Background(), transport.DialTimeout)
+	defer cancel()
+	_, session, err := t.dialer.Dial(ctx, t.url.String(), t.requestHeader.Header())
 	if err != nil {
 		return nil, err
 	}

@@ -49,7 +49,7 @@ func newNamespace(
 		eventHandlers:      newEventHandlerStore(),
 		connectionHandlers: newHandlerStore[*NamespaceConnectionFunc](),
 	}
-	nsp.adapter = adapterCreator(newAdapterSocketStore(socketStore), parserCreator)
+	nsp.adapter = adapterCreator(newAdapterSocketStore(name, socketStore), parserCreator)
 	return nsp
 }
 

@@ -41,19 +41,23 @@ func main() {
 	wtServer = &webtransport.Server{
 		H3: http3.Server{Addr: addr},
 	}
-	redisCli := redis.NewClient(&redis.Options{
+	redisClient := redis.NewClient(&redis.Options{
 		Addr:     "localhost:6379",
 		Password: "",
 		DB:       0,
 	})
-	_, err := redisCli.Ping(context.Background()).Result()
+	_, err := redisClient.Ping(context.Background()).Result()
 	if err != nil {
 		log.Fatalf("Could not connect to Redis: %v", err)
 	}
-	defer redisCli.Close()
+	defer redisClient.Close()
 
 	config.EIO.WebTransportServer = wtServer
-	config.AdapterCreator = adapter.NewRedisStreamAdapterCreator(redisCli, nil)
+	config.AdapterCreator = adapter.NewRedisStreamAdapterCreator(redisClient, &adapter.RedisStreamAdapterOptions{
+		// Must match ServerConnectionStateRecovery.Enabled below.
+		ConnectionStateRecovery:  true,
+		MaxDisconnectionDuration: 1 * time.Hour,
+	})
 	config.ServerConnectionStateRecovery.Enabled = true
 	config.ServerConnectionStateRecovery.MaxDisconnectionDuration = 1 * time.Hour
 	config.ServerConnectionStateRecovery.UseMiddlewares = false

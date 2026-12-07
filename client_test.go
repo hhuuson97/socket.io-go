@@ -149,9 +149,11 @@ func TestClient(t *testing.T) {
 			// Abruptly close the connection.
 			s.conn.eio.Close()
 		})
+		// The client can reconnect more than once before the socket is disconnected.
+		done := sync.OnceFunc(func() { tw.Done() })
 		manager.OnReconnect(func(attempt uint32) {
 			socket.Disconnect()
-			tw.Done()
+			done()
 		})
 
 		socket.Connect()
@@ -883,13 +885,16 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("should emit events in order", func(t *testing.T) {
-		_, _, manager, close := newTestServerAndClient(
+		io, _, manager, close := newTestServerAndClient(
 			t,
 			&ServerConfig{
 				AcceptAnyNamespace: true,
 			},
 			nil,
 		)
+		io.OnConnection(func(socket ServerSocket) {
+			socket.OnEvent("echo", func(_ string, ack func()) { ack() })
+		})
 		tw := utils.NewTestWaiter(1)
 		socket := manager.Socket("/", nil)
 
@@ -920,13 +925,16 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("should discard a volatile packet when the socket is not connected", func(t *testing.T) {
-		_, _, manager, close := newTestServerAndClient(
+		io, _, manager, close := newTestServerAndClient(
 			t,
 			&ServerConfig{
 				AcceptAnyNamespace: true,
 			},
 			nil,
 		)
+		io.OnConnection(func(socket ServerSocket) {
+			socket.OnEvent("getID", func(ack func(string)) { ack(string(socket.ID())) })
+		})
 		tw := utils.NewTestWaiter(1)
 		socket := manager.Socket("/", nil)
 
@@ -945,13 +953,16 @@ func TestClient(t *testing.T) {
 	})
 
 	t.Run("should send a volatile packet when the socket is connected", func(t *testing.T) {
-		_, _, manager, close := newTestServerAndClient(
+		io, _, manager, close := newTestServerAndClient(
 			t,
 			&ServerConfig{
 				AcceptAnyNamespace: true,
 			},
 			nil,
 		)
+		io.OnConnection(func(socket ServerSocket) {
+			socket.OnEvent("getID", func(ack func(string)) { ack(string(socket.ID())) })
+		})
 		tw := utils.NewTestWaiter(1)
 		socket := manager.Socket("/", nil)
 

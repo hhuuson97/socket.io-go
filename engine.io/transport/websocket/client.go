@@ -65,7 +65,10 @@ func (t *ClientTransport) Handshake() (hr *parser.HandshakeResponse, err error) 
 		t.dialOptions.HTTPHeader = t.requestHeader.Header()
 	}
 
-	t.conn, _, err = websocket.Dial(context.Background(), t.url.String(), t.dialOptions)
+	// The context only applies to the handshake.
+	ctx, cancel := context.WithTimeout(context.Background(), transport.DialTimeout)
+	defer cancel()
+	t.conn, _, err = websocket.Dial(ctx, t.url.String(), t.dialOptions)
 	if err != nil {
 		return
 	}
